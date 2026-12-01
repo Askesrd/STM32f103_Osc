@@ -27,6 +27,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+/* 用户编写的板级控制与示波器应用入口。 */
+#include "board.h"
+#include "scope_app.h"
 
 /* USER CODE END Includes */
 
@@ -98,6 +101,8 @@ int main(void)
   MX_TIM4_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* CubeMX 外设初始化后，只在此调用一次应用初始化。 */
+  ScopeApp_Init();
 
   /* USER CODE END 2 */
 
@@ -108,6 +113,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* 主循环调度：输入事件、显示 DMA 进度及阶段状态。 */
+    ScopeApp_Poll();
   }
   /* USER CODE END 3 */
 }
@@ -171,6 +178,8 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  /* 外设初始化等致命错误时先恢复板级控制引脚，再停在错误循环中。 */
+  Board_Safe();
   while (1)
   {
   }

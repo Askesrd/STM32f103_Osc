@@ -29,6 +29,9 @@
 **/.vscode/*.VC.db*
 **/.vscode/.browse.VC.db*
 
+# Local firmware development notes and stage test instructions.
+/F103_Osc/docs/
+
 # F103_Osc only: CubeMX copies optional CMSIS components that V1 does not use.
 # Keep the STM32F1 HAL, CMSIS core/device headers, and vendor licenses.
 /F103_Osc/Drivers/CMSIS/Core_A/
