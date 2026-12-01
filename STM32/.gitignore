@@ -1,0 +1,39 @@
+# Build outputs and generated CMake/Ninja files for STM32 projects.
+**/build/
+**/build-*/
+**/cmake-build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/compile_commands.json
+**/build.ninja
+**/.ninja_deps
+**/.ninja_log
+**/CMakeUserPresets.json
+
+# Firmware artifacts exported to a project root.
+/*/*.elf
+/*/*.hex
+/*/*.bin
+/*/*.map
+/*/*.o
+/*/*.obj
+/*/*.su
+
+# CubeMX scratch/backup files and IDE caches.
+**/mx.scratch
+**/*.ioc.bak
+**/.mxproject.bak
+**/.cache/
+**/.vscode/ipch/
+**/.vscode/*.VC.db*
+**/.vscode/.browse.VC.db*
+
+# F103_Osc only: CubeMX copies optional CMSIS components that V1 does not use.
+# Keep the STM32F1 HAL, CMSIS core/device headers, and vendor licenses.
+/F103_Osc/Drivers/CMSIS/Core_A/
+/F103_Osc/Drivers/CMSIS/DSP/
+/F103_Osc/Drivers/CMSIS/Lib/
+/F103_Osc/Drivers/CMSIS/NN/
+/F103_Osc/Drivers/CMSIS/RTOS/
+/F103_Osc/Drivers/CMSIS/RTOS2/
