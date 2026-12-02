@@ -205,8 +205,8 @@ static void RenderStrip(void)
     DrawText(66U, 183U, job.encoder_text, 2U, COLOR_CYAN);
     DrawText(226U, 186U, "AFE/ADC OFF", 1U, COLOR_AMBER);
     DrawKeyBadge(10U,  "ENC", 40U, INPUT_KEY_ENC);
-    DrawKeyBadge(113U, "RUN", 143U, INPUT_KEY_RUN);
-    DrawKeyBadge(216U, "AUTO", 240U, INPUT_KEY_AUTO);
+    DrawKeyBadge(216U, "RUN", 240U, INPUT_KEY_RUN);
+    DrawKeyBadge(113U, "AUTO", 143U, INPUT_KEY_AUTO);
     DrawText(10U, 229U, "LAST:", 1U, COLOR_MUTED);
     DrawText(48U, 229U, job.status.last_event, 1U, COLOR_WHITE);
 }
