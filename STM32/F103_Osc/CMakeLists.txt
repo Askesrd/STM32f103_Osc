@@ -49,6 +49,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/board.c
     App/Src/input.c
     App/Src/ili9341.c
+    App/Src/adc_acq.c
+    App/Src/scope_capture.c
     App/Src/scope_view.c
     App/Src/scope_app.c
 )

@@ -36,7 +36,8 @@ typedef struct
     uint16_t next_row;       /* 当前待发送条带相对矩形首行的偏移。 */
     uint16_t rows;           /* 当前条带的实际行数，最后一条可能少于四行。 */
     ScopeViewStatus status;  /* 此次刷新固定使用的界面数据快照。 */
-    char encoder_text[16];   /* 预先格式化的累计机械格数文本。 */
+    char rate_text[10];      /* 每个任务启动时预先格式化，避免逐条带执行 snprintf。 */
+    char frame_text[32];
 } ViewJob;
 
 static ViewJob job;
@@ -166,12 +167,27 @@ static void DrawText(uint16_t x, uint16_t y, const char *text, uint8_t scale,
     }
 }
 
-/* 绘制一个按键标签；根据应用传入的位掩码选择按住/释放的背景色。 */
-static void DrawKeyBadge(uint16_t x, const char *label, uint16_t text_x, uint8_t mask)
+/* 绘制一个按键标签；文字居中，按住时更换背景色，不隐含操作功能。 */
+static void DrawKeyBadge(uint16_t x, const char *label, uint8_t mask)
 {
     bool held = (job.status.held_keys & mask) != 0U;
+    uint16_t length = 0U;
+    for (const char *p = label; *p != '\0'; ++p) ++length;
+    uint16_t text_x = x + (94U - (12U * length - 2U)) / 2U;
     FillRect(x, 202U, 94U, 20U, held ? COLOR_ACTIVE : COLOR_AXIS);
     DrawText(text_x, 205U, label, 2U, COLOR_WHITE);
+}
+
+static const char *PhaseText(void)
+{
+    switch (job.status.phase)
+    {
+        case VIEW_CAPTURE_WAIT:  return "WAIT";
+        case VIEW_CAPTURE_READY: return "READY";
+        case VIEW_CAPTURE_ARM:   return "ARM";
+        case VIEW_CAPTURE_HOLD:  return "HOLD";
+        default:                 return "ERR";
+    }
 }
 
 /* 生成当前条带的所有像素；只在没有在途 DMA 时调用。
@@ -182,7 +198,7 @@ static void RenderStrip(void)
     FillRect(0U, 0U, ILI9341_WIDTH, ILI9341_HEIGHT, COLOR_BG);
     FillRect(0U, 0U, ILI9341_WIDTH, 20U, COLOR_PANEL);
     DrawText(10U, 3U, "F103 OSC", 2U, COLOR_WHITE);
-    DrawText(220U, 3U, "STAGE 1", 2U, COLOR_CYAN);
+    DrawText(220U, 3U, "STAGE 2", 2U, COLOR_CYAN);
 
     /* 为正式波形预留 300×160 区域：11 条竖线、9 条横线构成 10×8 格。 */
     for (uint16_t i = 0U; i <= 10U; ++i)
@@ -196,19 +212,30 @@ static void RenderStrip(void)
         FillRect(10U, y, 300U, 1U, (i == 0U || i == 4U || i == 8U) ? COLOR_AXIS : COLOR_GRID);
     }
 
-    /* 阶段 1 不采集 ADC，明确显示无波形，不生成虚假信号。 */
-    FillRect(66U, 86U, 188U, 28U, COLOR_BG);
-    DrawText(82U, 93U, "NO WAVEFORM", 2U, COLOR_MUTED);
-    /* 底部状态栏；后续输入变化仅重绘 y=180~239 的区域。 */
+    /* 当前只验证采集与冻结，尚不把 raw 映射成波形；网格暂作保留。 */
+    FillRect(60U, 80U, 200U, 40U, COLOR_BG);
+    DrawText(64U, 86U, "ADC CAPTURE TEST", 2U, COLOR_WHITE);
+    DrawText(128U, 105U, "NO WAVEFORM", 1U, COLOR_MUTED);
+
+    /* 底部两项可选测试参数：短按 ENC 切换高亮，旋转修改当前项。 */
     FillRect(0U, STATUS_Y, ILI9341_WIDTH, ILI9341_HEIGHT - STATUS_Y, COLOR_PANEL);
-    DrawText(10U, 186U, "ENCODER", 1U, COLOR_MUTED);
-    DrawText(66U, 183U, job.encoder_text, 2U, COLOR_CYAN);
-    DrawText(226U, 186U, "AFE/ADC OFF", 1U, COLOR_AMBER);
-    DrawKeyBadge(10U,  "ENC", 40U, INPUT_KEY_ENC);
-    DrawKeyBadge(216U, "RUN", 240U, INPUT_KEY_RUN);
-    DrawKeyBadge(113U, "AUTO", 143U, INPUT_KEY_AUTO);
-    DrawText(10U, 229U, "LAST:", 1U, COLOR_MUTED);
-    DrawText(48U, 229U, job.status.last_event, 1U, COLOR_WHITE);
+    uint16_t rate_color = job.status.test_selected ? COLOR_MUTED : COLOR_CYAN;
+    uint16_t test_color = job.status.test_selected ? COLOR_CYAN : COLOR_MUTED;
+    DrawText(10U, 186U, "RATE", 1U, rate_color);
+    DrawText(40U, 183U, job.rate_text, 2U, rate_color);
+    DrawText(112U, 184U, "TEST", 1U, test_color);
+    DrawText(112U, 192U, job.status.wrap_test ? "WRAP" : "NORMAL", 1U, test_color);
+    DrawText(178U, 186U, job.status.afe_on ? "AFE ON" : "AFE OFF", 1U,
+             job.status.afe_on ? COLOR_MUTED : COLOR_AMBER);
+    DrawText(246U, 183U, PhaseText(), 2U,
+             job.status.phase == VIEW_CAPTURE_ERROR ? COLOR_AMBER : COLOR_CYAN);
+
+    /* 与实物位置一致：编码器左、AUTO 中、RUN 右。 */
+    DrawKeyBadge(10U,  "ENC", INPUT_KEY_ENC);
+    DrawKeyBadge(113U, "AUTO", INPUT_KEY_AUTO);
+    DrawKeyBadge(216U, "RUN", INPUT_KEY_RUN);
+    DrawText(10U, 229U, job.frame_text, 1U, COLOR_WHITE);
+    DrawText(178U, 229U, job.status.last_event, 1U, COLOR_MUTED);
 }
 
 /* 绘制故障的统一出口：取消 LCD 窗口，清除任务和在途状态。 */
@@ -239,7 +266,17 @@ static HAL_StatusTypeDef Begin(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     job = (ViewJob){.active = true, .x = x, .y = y, .width = w, .height = h,
                     .status = *status};
     job.status.last_event[sizeof(job.status.last_event) - 1U] = '\0';
-    (void)snprintf(job.encoder_text, sizeof(job.encoder_text), "%+ld", (long)status->encoder_steps);
+    (void)snprintf(job.rate_text, sizeof(job.rate_text), "%luK", (unsigned long)(status->rate_hz / 1000U));
+    if (status->frame_count != 0U)
+    {
+        (void)snprintf(job.frame_text, sizeof(job.frame_text), "N:%u AVG:%u AT:%luK",
+                       (unsigned int)status->frame_count, (unsigned int)status->frame_avg,
+                       (unsigned long)(status->frame_rate_hz / 1000U));
+    }
+    else
+    {
+        (void)snprintf(job.frame_text, sizeof(job.frame_text), "NO FRAME");
+    }
     return HAL_OK;
 }
 

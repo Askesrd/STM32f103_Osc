@@ -22,7 +22,7 @@ void Board_SetBacklight(bool enabled);
 /**
  * @brief 控制 PA6 模拟通路使能。enabled=true 接通，false 隔离。
  * @note  开启前的 ADC 校准和前端稳定等待由应用层负责；本函数只改变引脚电平。
- *        阶段 1 不开启模拟通路。
+ *        阶段 2 已由应用层在校准和稳定等待后开启模拟通路。
  */
 void Board_SetAfeEnabled(bool enabled);
 
