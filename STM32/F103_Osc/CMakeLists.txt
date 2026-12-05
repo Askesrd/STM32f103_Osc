@@ -50,7 +50,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/input.c
     App/Src/ili9341.c
     App/Src/adc_acq.c
+    App/Src/scope_settings.c
+    App/Src/scope_trigger.c
     App/Src/scope_capture.c
+    App/Src/scope_measure.c
+    App/Src/scope_ui.c
+    App/Src/scope_autoset.c
     App/Src/scope_view.c
     App/Src/scope_app.c
 )

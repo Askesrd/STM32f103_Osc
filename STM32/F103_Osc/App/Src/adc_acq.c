@@ -32,6 +32,7 @@ static struct
     uint64_t last_written;     /* 上一次成功快照，不允许逻辑写入序号倒退。 */
     uint32_t snapshot_since;
     bool snapshot_waiting;
+    bool cleanup_ok;          /* 故障后 HAL 是否完成干净收尾，决定是否允许丢帧重启。 */
     bool cycle_counter;
     uint32_t start_tick;
     uint32_t start_cycle;
@@ -73,12 +74,14 @@ static void Fail(uint32_t reason)
     acq.accept_irq = false;
     UnlockIrq(saved);
 
-    (void)HAL_TIM_Base_Stop(&htim3);
-    (void)HAL_ADC_Stop_DMA(&hadc1);
+    HAL_StatusTypeDef timer_status = HAL_TIM_Base_Stop(&htim3);
+    HAL_StatusTypeDef adc_status = HAL_ADC_Stop_DMA(&hadc1);
     ADC1->CR2 &= ~(ADC_CR2_EXTTRIG | ADC_CR2_DMA | ADC_CR2_ADON);
     DMA1_Channel1->CCR &= ~DMA_ENABLE_BITS;
     __HAL_DMA_CLEAR_FLAG(hadc1.DMA_Handle, DMA_FLAG_GL1);
     HAL_NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+    acq.cleanup_ok = timer_status == HAL_OK && adc_status == HAL_OK &&
+                     hadc1.DMA_Handle->State == HAL_DMA_STATE_READY;
     acq.frozen.ring = NULL;
     acq.state = ADC_ACQ_FAULT;
 }
@@ -164,6 +167,7 @@ HAL_StatusTypeDef AdcAcq_Start(uint32_t rate_hz)
     UnlockIrq(saved);
     acq.last_written = 0U;
     acq.snapshot_waiting = false;
+    acq.cleanup_ok = false;
     acq.frozen = (AdcAcqFrozen){0};
 
     /* HAL 的 pData 参数虽为 uint32_t*，但实际搬运宽度由 DMA 半字配置决定。
@@ -286,6 +290,21 @@ HAL_StatusTypeDef AdcAcq_GetProgress(AdcAcqProgress *progress)
     return HAL_BUSY;
 }
 
+bool AdcAcq_GetSpan(const AdcAcqProgress *snapshot, uint64_t first, uint16_t max_count, AdcAcqSpan *span)
+{
+    if (span == NULL || snapshot == NULL || max_count == 0U || acq.state != ADC_ACQ_RUNNING ||
+        first >= snapshot->written || snapshot->written - first > ADC_ACQ_RING_COUNT) return false;
+    uint16_t index = (uint16_t)(first & (ADC_ACQ_RING_COUNT - 1U));
+    uint32_t available = (uint32_t)(snapshot->written - first);
+    uint32_t contiguous = ADC_ACQ_RING_COUNT - index;
+    if (available > contiguous) available = contiguous;
+    if (available > max_count) available = max_count;
+    __DMB(); /* 在寄存器进度已确认后，才允许执行对 SRAM 的 volatile 样本读。 */
+    span->samples = &adc_ring[index];
+    span->count = (uint16_t)available;
+    return true;
+}
+
 HAL_StatusTypeDef AdcAcq_RequestStop(void)
 {
     if (acq.state != ADC_ACQ_RUNNING) return HAL_BUSY;
@@ -377,6 +396,20 @@ void AdcAcq_Abort(void)
 {
     if (acq.state == ADC_ACQ_RUNNING || acq.state == ADC_ACQ_STOPPING || acq.state == ADC_ACQ_FROZEN)
         Fail(ADC_ACQ_ERR_ABORT);
+}
+
+HAL_StatusTypeDef AdcAcq_TryRecover(void)
+{
+    const uint32_t recoverable = ADC_ACQ_ERR_SEQUENCE | ADC_ACQ_ERR_PROGRESS;
+    if (acq.state != ADC_ACQ_FAULT || !acq.cleanup_ok || acq.faults == 0U ||
+        (acq.faults & ~recoverable) != 0U || (TIM3->CR1 & TIM_CR1_CEN) != 0U ||
+        (ADC1->CR2 & (ADC_CR2_ADON | ADC_CR2_EXTTRIG | ADC_CR2_DMA)) != 0U ||
+        (DMA1_Channel1->CCR & DMA_CCR_EN) != 0U || hadc1.DMA_Handle->State != HAL_DMA_STATE_READY)
+        return HAL_ERROR;
+    /* 上一次缓冲及结果全部无效，错误位供上层记录；Start 会重置本次计算。 */
+    acq.frozen.ring = NULL;
+    acq.state = ADC_ACQ_IDLE;
+    return HAL_OK;
 }
 
 AdcAcqState AdcAcq_GetState(void) { return acq.state; }

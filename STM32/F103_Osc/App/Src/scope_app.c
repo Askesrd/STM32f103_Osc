@@ -1,401 +1,433 @@
-/* 应用调度层：协调板级安全、输入、采集和显示。
-   阶段 2 仅发起定长自检；采集活跃时不提交 LCD 绘制或串口文本。 */
+/* 阶段 5 整机调度：ADC 采集与显示/诊断互斥，单帧所有权明确。
+   输入、菜单、自动设置均通过请求及非阻塞采集状态机实现。 */
 #include "scope_app.h"
 #include "board.h"
 #include "input.h"
 #include "ili9341.h"
 #include "scope_view.h"
 #include "scope_capture.h"
+#include "scope_autoset.h"
 #include "spi.h"
 #include "usart.h"
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdbool.h>
-#include <stdint.h>
+#include <string.h>
 
-#define UART_LOG_TIMEOUT_MS 25U
-#define HEARTBEAT_MS        2000U
-#define AFE_POWER_WAIT_MS   500U
-#define AFE_SETTLE_MS       20U
-#define DEFAULT_RATE_INDEX  2U       /* 50 kSa/s。 */
-#define WRAP_TEST_TARGET    (2U * ADC_ACQ_RING_COUNT + 1024U)
+#define AFE_POWER_WAIT_MS 500U
+#define AFE_SETTLE_MS 20U
+#define HEARTBEAT_MS 2000U
+#define LOG_TIMEOUT_MS 30U
+#define DROP_LIMIT 3U
 
-typedef enum
-{
-    DISPLAY_FAULT,
-    DISPLAY_FIRST_FRAME,
-    DISPLAY_IDLE,
-    DISPLAY_STATUS_FRAME
-} DisplayState;
-
-typedef enum
-{
-    AFE_FAULT,
-    AFE_POWER_WAIT, /* 校准成功，仍保持隔离，等待上电稳定。 */
-    AFE_SETTLING,   /* PA6 已使能，再等待模拟信号建立。 */
-    AFE_READY
-} AfeState;
+typedef enum { DISPLAY_FAULT, DISPLAY_FIRST, DISPLAY_IDLE, DISPLAY_UPDATE } DisplayState;
+typedef enum { AFE_FAULT, AFE_POWER_WAIT, AFE_SETTLING, AFE_READY } AfeState;
 
 static struct
 {
     bool input_ok;
-    bool status_dirty;
-    bool start_pending;            /* RUN 请求已受理，等 SPI 最后一条传输完成。 */
+    bool run_requested;  /* 用户希望持续布防，与当下 ADC 是否正在采样分开。 */
+    bool autoset_active;
+    bool resume_before_autoset;
+    bool rebuild_wave;
     bool capture_fault_reported;
-    uint8_t rate_index;
+    uint8_t dirty;
+    uint8_t display_regions;
+    uint8_t consecutive_drops;
     DisplayState display;
     AfeState afe;
-    ScopeViewStatus view;          /* 仅应用修改；绘图模块复制数值与短字符串。 */
-    uint32_t frame_started;
+    ScopeViewStatus view; /* 主界面设置和 UI 的唯一可变模型。 */
+    ScopeCalibration calibration;
+    ScopeAutoSet autoset;
+    uint32_t display_started;
     uint32_t afe_started;
     uint32_t last_heartbeat;
+    uint32_t last_frame_tick;
+    uint32_t last_draw_ms;
     uint32_t uart_errors;
     uint32_t capture_errors;
-    uint32_t continuity_errors;
+    uint32_t seen_overruns;
 } app;
 
-/* 当前采集一旦启动，至少等到安全停采后才允许较慢的工作。 */
-static bool IsCapturing(void)
-{
-    ScopeCaptureState state = ScopeCapture_GetState();
-    return state == SCOPE_CAPTURE_COLLECTING || state == SCOPE_CAPTURE_STOPPING;
-}
-
-/* 短有界文本复制，供输入事件和状态机使用；本函数不触发屏幕传输。 */
+/* 所有菜单/状态提示均为短 UTF-8 字符串，只在状态变化时置脏，不逐帧重画按钮。 */
 static void SetEvent(const char *message)
 {
-    uint16_t i = 0U;
-    while (i + 1U < sizeof(app.view.last_event) && message[i] != '\0')
-    {
-        app.view.last_event[i] = message[i];
-        ++i;
-    }
-    app.view.last_event[i] = '\0';
-    app.status_dirty = true;
+    size_t n = strlen(message);
+    if (n >= sizeof(app.view.last_event)) n = sizeof(app.view.last_event) - 1U;
+    if (strlen(app.view.last_event) == n && memcmp(app.view.last_event, message, n) == 0) return;
+    memcpy(app.view.last_event, message, n);
+    app.view.last_event[n] = '\0';
+    app.dirty |= SCOPE_VIEW_FOOTER;
 }
 
-/* 所有文本日志在未采集时发送，避免 HAL_UART_Transmit 阻塞 DMA 进度轮询。
-   阶段 6 会进一步独立为 scope_protocol 的非阻塞接口。 */
 static void Log(const char *format, ...)
 {
-    char message[160];
+    /* 只在 ADC 已停止时调用；长度/阻塞时间有上限，阶段 6 再接非阻塞协议。 */
+    char line[208];
     va_list args;
     va_start(args, format);
-    int length = vsnprintf(message, sizeof(message), format, args);
+    int length = vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    if (length <= 0 || (unsigned int)length >= sizeof(message) ||
-        HAL_UART_Transmit(&huart1, (const uint8_t *)message,
-                          (uint16_t)length, UART_LOG_TIMEOUT_MS) != HAL_OK)
-    {
+    if (length <= 0 || (unsigned)length >= sizeof(line) ||
+        HAL_UART_Transmit(&huart1, (const uint8_t *)line, (uint16_t)length, LOG_TIMEOUT_MS) != HAL_OK)
         ++app.uart_errors;
+}
+
+/* nano printf 不依赖 %llu；Normal 可能长时间等待，逻辑点数不能截成 32 位。 */
+static const char *U64(uint64_t value, char buffer[21])
+{
+    char *p = buffer + 20;
+    *p = '\0';
+    do { *--p = (char)('0' + value % 10U); value /= 10U; } while (value != 0U);
+    return p;
+}
+
+static void RefreshPhase(void)
+{
+    ScopeViewPhase phase;
+    if (app.afe == AFE_FAULT) phase = VIEW_ERROR;
+    else if (app.afe != AFE_READY) phase = VIEW_POWER_WAIT;
+    else if (app.autoset_active) phase = VIEW_AUTOSET;
+    else if (app.run_requested && !app.view.ui.menu_open) phase = VIEW_RUNNING;
+    else phase = app.view.has_frame ? VIEW_HOLD : VIEW_READY;
+    if (phase != app.view.phase)
+    {
+        app.view.phase = phase;
+        app.dirty |= SCOPE_VIEW_HEADER;
+        if (!app.view.has_frame) app.dirty |= SCOPE_VIEW_PLOT;
     }
 }
 
-/* ADC/TIM/DMA 故障：隔离 AFE，保留正常 LCD 与输入以展示错误；不发布不可信的帧。 */
 static void CaptureFault(const char *where)
 {
-    app.start_pending = false;
+    if (ScopeCapture_IsActive()) ScopeCapture_Abort();
+    app.run_requested = false;
+    app.autoset_active = false;
     Board_SetAfeEnabled(false);
     app.afe = AFE_FAULT;
     app.view.afe_on = false;
-    app.view.frame_count = 0U;
-    app.view.phase = VIEW_CAPTURE_ERROR;
-    SetEvent("RESET TO RETRY");
+    app.view.has_frame = false;
+    app.rebuild_wave = true;
+    app.dirty |= SCOPE_VIEW_ALL;
+    RefreshPhase();
+    SetEvent("采集故障");
     if (!app.capture_fault_reported)
     {
-        uint32_t faults = AdcAcq_GetFaults();
         ++app.capture_errors;
-        if ((faults & (ADC_ACQ_ERR_SEQUENCE | ADC_ACQ_ERR_PROGRESS)) != 0U)
-            ++app.continuity_errors;
         app.capture_fault_reported = true;
-        Log("CAPTURE ERROR %s cap=0x%lX adc=0x%lX faults=%lu continuity=%lu; AFE OFF\r\n",
-            where, (unsigned long)ScopeCapture_GetFaults(), (unsigned long)faults,
-            (unsigned long)app.capture_errors, (unsigned long)app.continuity_errors);
+        Log("CAPTURE ERROR %s cap=0x%lX adc=0x%lX faults=%lu; AFE OFF\r\n", where,
+            (unsigned long)ScopeCapture_GetFaults(), (unsigned long)AdcAcq_GetFaults(), (unsigned long)app.capture_errors);
     }
 }
 
-/* LCD 故障时不再启动采集；撤销可能的冻结帧，并恢复整板安全电平。 */
 static void DisplayFault(const char *where, HAL_StatusTypeDef status)
 {
-    if (IsCapturing() || ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY)
-        ScopeCapture_Abort();
+    if (ScopeCapture_IsActive() || ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY) ScopeCapture_Abort();
     Board_Safe();
     ILI9341_AbortWrite();
     app.display = DISPLAY_FAULT;
     app.afe = AFE_FAULT;
-    app.start_pending = false;
+    app.run_requested = false;
+    app.autoset_active = false;
     app.view.afe_on = false;
-    app.view.phase = VIEW_CAPTURE_ERROR;
-    app.view.frame_count = 0U;
-    Log("LCD ERROR %s hal=%u; BL/OE safe, AFE OFF\r\n", where, (unsigned int)status);
+    Log("LCD ERROR %s hal=%u; AFE OFF\r\n", where, (unsigned)status);
 }
 
-/* main 完成 MX_*_Init 后调用一次。上电先隔离模拟通路、校准 ADC，再初始化 UI。 */
 void ScopeApp_Init(void)
 {
     Board_Safe();
     app.afe_started = HAL_GetTick();
-    app.rate_index = DEFAULT_RATE_INDEX;
-    app.view.rate_hz = AdcAcq_RateAt(app.rate_index);
-    app.view.phase = VIEW_CAPTURE_WAIT;
-    SetEvent("POWER WAIT");
-    Log("\r\nBOOT F103_Osc stage2; AFE=OFF ADC=OFF SYSCLK=%lu\r\n",
-        (unsigned long)HAL_RCC_GetSysClockFreq());
-
+    ScopeSettings_Default(&app.view.settings);
+    ScopeUi_Init(&app.view.ui);
+    app.calibration = ScopeCalibration_Nominal();
+    app.view.calibrated = app.calibration.calibrated;
+    SetEvent("电源等待");
+    Log("\r\nBOOT F103_Osc stage5-fs; AFE=OFF ADC=OFF SYSCLK=%lu\r\n", (unsigned long)HAL_RCC_GetSysClockFreq());
     if (ScopeCapture_Init() == HAL_OK)
     {
         app.afe = AFE_POWER_WAIT;
-        Log("ADC CAL OK; ADC OFF; TIM3 TRGO DMA1 CH1 4096 x 16bit\r\n");
+        Log("ADC CAL OK; ring=4096 frame=2048 pre=512; UNCAL nominal\r\n");
     }
-    else CaptureFault("init/calibration");
-
+    else CaptureFault("init");
     Board_PrepareLcd();
-    HAL_StatusTypeDef lcd_status = ILI9341_Init(&hspi1);
-    if (lcd_status != HAL_OK) DisplayFault("init", lcd_status);
-
-    HAL_StatusTypeDef input_status = Input_Init();
-    app.input_ok = input_status == HAL_OK;
+    HAL_StatusTypeDef lcd = ILI9341_Init(&hspi1);
+    if (lcd != HAL_OK) DisplayFault("init", lcd);
+    HAL_StatusTypeDef input = Input_Init();
+    app.input_ok = input == HAL_OK;
     if (!app.input_ok)
     {
-        Board_Safe();
-        ILI9341_AbortWrite();
-        app.display = DISPLAY_FAULT;
-        app.afe = AFE_FAULT;
-        Log("INPUT ERROR TIM4 start hal=%u; AFE OFF\r\n", (unsigned int)input_status);
-        return;
+        Board_Safe(); ILI9341_AbortWrite(); app.display = DISPLAY_FAULT; app.afe = AFE_FAULT;
+        Log("INPUT ERROR hal=%u; AFE OFF\r\n", (unsigned)input); return;
     }
-    app.view.held_keys = Input_HeldKeys();
-    Log("INPUT OK; ENC selects RATE/TEST; RUN captures; AUTO reserved\r\n");
-
-    if (lcd_status == HAL_OK)
+    app.view.ui.held_keys = Input_HeldKeys();
+    RefreshPhase();
+    if (lcd == HAL_OK)
     {
-        app.frame_started = HAL_GetTick();
+        app.display_started = HAL_GetTick();
         HAL_StatusTypeDef status = ScopeView_BeginInitial(&app.view);
-        if (status == HAL_OK)
-        {
-            app.display = DISPLAY_FIRST_FRAME;
-            app.status_dirty = false;
-        }
+        if (status == HAL_OK) { app.display = DISPLAY_FIRST; app.dirty = 0U; }
         else DisplayFault("first window", status);
     }
     app.last_heartbeat = HAL_GetTick();
 }
 
-/* 安全上电状态机：至少等待 500 ms，并在 AFE 接通后等待 20 ms 才允许布防。 */
 static void PollAfe(uint32_t now)
 {
-    if (app.afe == AFE_POWER_WAIT && app.display != DISPLAY_FAULT &&
-        app.display != DISPLAY_FIRST_FRAME && (uint32_t)(now - app.afe_started) >= AFE_POWER_WAIT_MS)
+    if (app.afe == AFE_POWER_WAIT && app.display != DISPLAY_FAULT && app.display != DISPLAY_FIRST &&
+        (uint32_t)(now - app.afe_started) >= AFE_POWER_WAIT_MS)
     {
-        Board_SetAfeEnabled(true);
-        app.view.afe_on = true;
-        app.afe_started = HAL_GetTick();
-        app.afe = AFE_SETTLING;
-        SetEvent("AFE SETTLING");
+        Board_SetAfeEnabled(true); app.view.afe_on = true;
+        app.afe_started = HAL_GetTick(); app.afe = AFE_SETTLING;
+        SetEvent("前端稳定");
     }
     else if (app.afe == AFE_SETTLING && (uint32_t)(now - app.afe_started) >= AFE_SETTLE_MS)
     {
         app.afe = AFE_READY;
-        app.view.phase = VIEW_CAPTURE_READY;
-        SetEvent("RUN TO CAPTURE");
-        Log("STAGE2 READY; AFE ON settled; ADC idle; defaults 50 kSa/s NORMAL\r\n");
+        SetEvent("准备就绪"); RefreshPhase();
+        Log("STAGE5 READY; RUN start/stop, AUTO autoset, ENC select/edit, long menu (MODE/FS)\r\n");
     }
 }
 
-/* 对冻结的同一组样本计算自检 raw 统计；绝不在 DMA 正写环时遍历数组。
-   后续校准、频率等产品测量会归入 scope_measure，本阶段暂不推算输入电压。 */
-static void ReportFrame(bool report)
+static const char *ReasonName(ScopeFrameReason reason)
+{
+    switch (reason)
+    {
+        case SCOPE_FRAME_TRIGGERED: return "TRIGGER";
+        case SCOPE_FRAME_AUTO_FREE: return "AUTO/FREE";
+        case SCOPE_FRAME_STOP_FREE: return "STOP/FREE";
+        default: return "PROBE";
+    }
+}
+
+static void LogFrame(const ScopeFrame *frame, const ScopeCaptureStats *stats, const ScopeMeasurements *m)
+{
+    char written[21], first[21], target[21], scanned[21];
+    unsigned trigger_index = frame->trigger_index;
+    uint32_t epochs = stats->progress.half_events;
+    uint32_t observed = stats->timing_valid ? (uint32_t)(stats->progress.written * 1000000ULL / stats->elapsed_us) : 0U;
+    uint32_t now = HAL_GetTick();
+    uint32_t frame_interval = app.last_frame_tick == 0U ? 0U : now - app.last_frame_tick;
+    app.last_frame_tick = now;
+    Log("FRAME id=%lu reason=%s mode=%s fs=%lu t_us=%lu n=%u trig=%u written=%s first=%s start=%u next=%u\r\n",
+        (unsigned long)frame->sequence, ReasonName(frame->reason), ScopeSettings_ModeName(frame->trigger.mode),
+        (unsigned long)frame->sample_rate_hz, (unsigned long)frame->time_div_us, (unsigned)frame->count, trigger_index,
+        U64(stats->progress.written, written), U64(frame->first_sample, first), (unsigned)frame->start_index, (unsigned)stats->progress.next_index);
+    if (frame->reason == SCOPE_FRAME_TRIGGERED)
+        Log("TRIG edge=%s level_mv=%ld lo=%u hi=%u prev=%u at=%u pre=512 post=1535 target=%s\r\n",
+            ScopeSettings_EdgeName(frame->trigger.edge), (long)frame->trigger.level_mv, (unsigned)frame->band.low,
+            (unsigned)frame->band.high, (unsigned)ScopeFrame_GetSample(frame, SCOPE_PRETRIGGER_COUNT - 1U),
+            (unsigned)ScopeFrame_GetSample(frame, SCOPE_PRETRIGGER_COUNT), U64(stats->target_written, target));
+    Log("MEAS vmin_mv=%ld vmax_mv=%ld vpp_mv=%lu avg_mv=%ld f_mhz=%lu valid=%u cycles=%u raw=%u/%u/%u ovr=%u UNCAL\r\n",
+        (long)m->min_mv, (long)m->max_mv, (unsigned long)m->vpp_mv, (long)m->mean_mv,
+        (unsigned long)m->frequency_mhz, (unsigned)m->frequency_valid, (unsigned)m->periods,
+        (unsigned)m->raw_min, (unsigned)m->raw_mean, (unsigned)m->raw_max, (unsigned)m->clipped);
+    Log("TIMING valid=%u us=%lu sps=%lu ht=%lu tc=%lu scanned=%s lag=%lu retry=%lu overrun=%lu draw_ms=%lu period_ms=%lu\r\n",
+        (unsigned)stats->timing_valid, (unsigned long)stats->elapsed_us, (unsigned long)observed,
+        (unsigned long)(epochs / 2U + (epochs & 1U)), (unsigned long)(epochs / 2U), U64(stats->scanned, scanned),
+        (unsigned long)stats->peak_backlog, (unsigned long)stats->scan_retries, (unsigned long)ScopeCapture_GetDiagnostics()->overruns,
+        (unsigned long)app.last_draw_ms, (unsigned long)frame_interval);
+}
+
+static void ReportFrame(void)
 {
     const ScopeFrame *frame = ScopeCapture_GetFrame();
     const ScopeCaptureStats *stats = ScopeCapture_GetStats();
-    if (frame == NULL || stats == NULL || frame->count != SCOPE_FRAME_SAMPLE_COUNT)
+    ScopeMeasurements result;
+    if (frame == NULL || stats == NULL || !ScopeMeasure_Compute(frame, &result))
+    { ScopeCapture_Abort(); CaptureFault("frame/measure"); return; }
+    app.consecutive_drops = 0U;
+    if (frame->reason == SCOPE_FRAME_PROBE)
     {
-        ScopeCapture_Abort();
-        CaptureFault("invalid frame");
+        if (app.autoset_active)
+        {
+            Log("PROBE fs=%lu vpp_mv=%lu f_mhz=%lu valid=%u\r\n", (unsigned long)frame->sample_rate_hz,
+                (unsigned long)result.vpp_mv, (unsigned long)result.frequency_mhz, (unsigned)result.frequency_valid);
+            bool done = ScopeAutoSet_Accept(&app.autoset, &result, &app.view.settings);
+            if (done)
+            {
+                ScopeTimebase tb;
+                if (!ScopeSettings_ResolveTimebase(&app.view.settings, &tb))
+                { ScopeCapture_Abort(); CaptureFault("autoset timebase"); return; }
+                app.autoset_active = false; app.run_requested = true;
+                app.view.has_frame = false; app.rebuild_wave = true; app.dirty |= SCOPE_VIEW_ALL;
+                SetEvent("设置完成");
+                Log("AUTOSET DONE time_us=%lu fs=%lu fs_policy=%s vdiv_mv=%u y_mv=%ld level_mv=%ld hyst_mv=%u mode=AUTO\r\n",
+                    (unsigned long)tb.us_per_div, (unsigned long)tb.sample_rate_hz,
+                    app.view.settings.rate_index == SCOPE_RATE_AUTO ? "AUTO" : "FIXED",
+                    (unsigned)ScopeSettings_Vdiv(app.view.settings.vdiv_index), (long)app.view.settings.y_offset_mv,
+                    (long)app.view.settings.trigger.level_mv, (unsigned)app.view.settings.trigger.hysteresis_mv);
+            }
+        }
+        /* 探测帧只是 Auto Set 中间数据，不当成真正的触发结果。 */
+        if (ScopeCapture_Release() != HAL_OK) CaptureFault("probe release");
+        RefreshPhase();
         return;
     }
 
-    uint32_t sum = 0U;
-    uint16_t min = 4095U;
-    uint16_t max = 0U;
-    for (uint16_t i = 0U; i < frame->count; ++i)
-    {
-        uint16_t raw = ScopeFrame_GetSample(frame, i);
-        if (raw > 4095U)
-        {
-            ScopeCapture_Abort();
-            CaptureFault("raw out of range");
-            return;
-        }
-        sum += raw;
-        if (raw < min) min = raw;
-        if (raw > max) max = raw;
-    }
-    app.view.frame_count = frame->count;
-    app.view.frame_avg = (uint16_t)((sum + frame->count / 2U) / frame->count);
+    app.view.measurement = result;
+    app.view.frame_sequence = frame->sequence;
     app.view.frame_rate_hz = frame->sample_rate_hz;
-    app.view.phase = VIEW_CAPTURE_HOLD;
-    SetEvent(frame->reason == SCOPE_FRAME_STOP_FREE ? "STOP FREE" : "FRAME FROZEN");
-    if (!report) return;
-
-    /* 阶段 2 最多采 10 秒，写入数范围内可安全转成 32 位以适配 nano printf。
-       逻辑写入位置及帧元数据本身仍为 64 位，以支持之后的长期等待。 */
-    uint32_t written = (uint32_t)stats->progress.written;
-    uint32_t observed = stats->timing_valid ? (uint32_t)((uint64_t)written * 1000000U / stats->elapsed_us) : 0U;
-    Log("FRAME id=%lu reason=%s fs=%lu target=%lu written=%lu ht=%lu tc=%lu\r\n",
-        (unsigned long)frame->sequence, frame->reason == SCOPE_FRAME_FREE ? "FREE" : "STOP/FREE",
-        (unsigned long)frame->sample_rate_hz, (unsigned long)stats->target_samples,
-        (unsigned long)written, (unsigned long)((stats->progress.half_events + 1U) / 2U),
-        (unsigned long)(stats->progress.half_events / 2U));
-    Log("DATA n=%u first=%lu start=%u next=%u min=%u max=%u avg=%u\r\n",
-        (unsigned int)frame->count, (unsigned long)frame->first_sample,
-        (unsigned int)frame->start_index, (unsigned int)stats->progress.next_index,
-        (unsigned int)min, (unsigned int)max, (unsigned int)app.view.frame_avg);
-    Log("TIMING valid=%u elapsed_us=%lu measured_sps=%lu wraps=%lu continuity=%lu\r\n",
-        (unsigned int)stats->timing_valid, (unsigned long)stats->elapsed_us, (unsigned long)observed,
-        (unsigned long)(written / ADC_ACQ_RING_COUNT), (unsigned long)app.continuity_errors);
+    app.view.frame_time_div_us = frame->time_div_us;
+    app.view.frame_reason = frame->reason;
+    app.view.frame_edge = frame->trigger.edge;
+    app.view.frame_level_mv = frame->trigger.level_mv;
+    app.view.calibrated = frame->calibration.calibrated;
+    app.view.has_frame = true;
+    app.rebuild_wave = true;
+    app.dirty |= SCOPE_VIEW_PLOT | SCOPE_VIEW_MEAS;
+    if (frame->trigger.mode == SCOPE_MODE_SINGLE && frame->reason == SCOPE_FRAME_TRIGGERED) app.run_requested = false;
+    SetEvent(frame->reason == SCOPE_FRAME_TRIGGERED ? "已触发" : frame->reason == SCOPE_FRAME_AUTO_FREE ? "自动帧" : "停止帧");
+    RefreshPhase();
+    LogFrame(frame, stats, &result);
 }
 
-/* ScopeCapture_Poll 每一轮优先推进，状态进入 FRAME_READY 的那轮才报告一次新帧。 */
 static void PollCapture(void)
 {
     ScopeCaptureState before = ScopeCapture_GetState();
     ScopeCapture_Poll();
     ScopeCaptureState after = ScopeCapture_GetState();
-    if (after == SCOPE_CAPTURE_FRAME_READY && before != after) ReportFrame(true);
-    else if (after == SCOPE_CAPTURE_ERROR && !app.capture_fault_reported) CaptureFault("poll");
+    if (after == SCOPE_CAPTURE_ERROR && !app.capture_fault_reported) { CaptureFault("poll"); return; }
+    if (after == SCOPE_CAPTURE_FRAME_READY && before != after) ReportFrame();
+
+    /* 覆盖丢帧时只在硬件安全停稳后记录/重启；连续三次则暂停，避免无休止错误循环。 */
+    if (!ScopeCapture_IsActive())
+    {
+        const ScopeCaptureDiagnostics *diag = ScopeCapture_GetDiagnostics();
+        if (diag->overruns != app.seen_overruns)
+        {
+            app.seen_overruns = diag->overruns;
+            app.view.overruns = diag->overruns;
+            app.dirty |= SCOPE_VIEW_FOOTER;
+            ++app.consecutive_drops;
+            Log("DROP overrun=%lu continuity=%lu last_adc=0x%lX consecutive=%u\r\n", (unsigned long)diag->overruns,
+                (unsigned long)diag->continuity_losses, (unsigned long)diag->last_adc_faults, (unsigned)app.consecutive_drops);
+            if (app.consecutive_drops >= DROP_LIMIT)
+            {
+                app.run_requested = false; app.autoset_active = false; SetEvent("溢出停止");
+            }
+            else SetEvent("丢帧重试");
+            RefreshPhase();
+        }
+    }
 }
 
-/* RUN 短按：发起一次新的定长采集，或在慢档/WRAP 采集期间尽快冻结。 */
+static void CancelAutoSet(bool resume)
+{
+    if (!app.autoset_active) return;
+    app.autoset_active = false;
+    app.run_requested = resume && app.resume_before_autoset;
+    if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
+    SetEvent("取消自动");
+}
+
+static void StartAutoSet(void)
+{
+    if (app.afe != AFE_READY || app.view.ui.menu_open) return;
+    if (app.autoset_active) { CancelAutoSet(true); RefreshPhase(); return; }
+    app.resume_before_autoset = app.run_requested;
+    app.run_requested = false;
+    app.autoset_active = true;
+    app.consecutive_drops = 0U;
+    if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
+    ScopeAutoSet_Begin(&app.autoset, &app.view.settings);
+    SetEvent("自动设置"); RefreshPhase();
+}
+
 static void OnRun(void)
 {
-    if (app.afe != AFE_READY || app.display == DISPLAY_FAULT)
+    if (app.afe != AFE_READY || app.display == DISPLAY_FAULT) return;
+    if (app.autoset_active) { CancelAutoSet(false); RefreshPhase(); return; }
+    app.run_requested = !app.run_requested;
+    if (app.run_requested) { app.consecutive_drops = 0U; SetEvent("等待触发"); }
+    else
     {
-        SetEvent(app.afe == AFE_FAULT ? "RESET TO RETRY" : "WAIT AFE");
-        return;
+        if (ScopeCapture_IsActive()) ScopeCapture_RequestStop();
+        SetEvent("已停止");
     }
-    if (IsCapturing())
-    {
-        ScopeCapture_RequestStop();
-        SetEvent("STOP REQUEST");
-        return;
-    }
-    if (app.start_pending)
-    {
-        /* DMA 尚未启动，再短按可取消。旧帧还未释放时继续保持。 */
-        app.start_pending = false;
-        if (ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY) ReportFrame(false);
-        else app.view.phase = VIEW_CAPTURE_READY;
-        if (app.afe == AFE_READY) SetEvent("ARM CANCELLED");
-        return;
-    }
-
-    app.start_pending = true;
-    app.view.phase = VIEW_CAPTURE_ARM;
-    app.view.frame_count = 0U;
-    SetEvent("ARM");
+    RefreshPhase();
 }
 
-/* 将已消抖的输入事件翻译成临时自检参数。正式五参数循环/菜单在 Stage 5 接入。
-   采集中仍可轮询 RUN，但冻结参数，不打印每次旋钮/按键事件（避免串口干扰采样）。 */
 static void ProcessInput(const InputEvents *events)
 {
-    if (app.view.held_keys != events->held)
-    {
-        app.view.held_keys = events->held;
-        app.status_dirty = true;
-    }
+    if (app.afe == AFE_FAULT) return;
+    uint8_t old_vdiv = app.view.settings.vdiv_index;
+    int32_t old_y = app.view.settings.y_offset_mv;
+    uint32_t action = ScopeUi_HandleEvents(&app.view.ui, &app.view.settings, events);
+    if ((action & SCOPE_UI_STATUS) != 0U) app.dirty |= SCOPE_VIEW_HEADER | SCOPE_VIEW_FOOTER;
+    if ((action & SCOPE_UI_PLOT) != 0U) app.dirty |= SCOPE_VIEW_PLOT;
+    if (old_vdiv != app.view.settings.vdiv_index || old_y != app.view.settings.y_offset_mv)
+        app.rebuild_wave = true;
 
-    bool settings_allowed = !IsCapturing() && !app.start_pending && app.afe != AFE_FAULT;
-    if (settings_allowed && events->encoder_steps != 0)
+    if ((action & SCOPE_UI_REARM) != 0U)
     {
-        if (app.view.test_selected)
-        {
-            /* 两档选择夹在两端，不循环；正向为 WRAP，反向为 NORMAL。 */
-            app.view.wrap_test = events->encoder_steps > 0;
-            SetEvent(app.view.wrap_test ? "WRAP TEST" : "NORMAL TEST");
-        }
-        else
-        {
-            int64_t index = (int64_t)app.rate_index + events->encoder_steps;
-            if (index < 0) index = 0;
-            if (index >= ADC_ACQ_RATE_COUNT) index = ADC_ACQ_RATE_COUNT - 1U;
-            app.rate_index = (uint8_t)index;
-            app.view.rate_hz = AdcAcq_RateAt(app.rate_index);
-            SetEvent("RATE CHANGE");
-        }
+        if (app.autoset_active) CancelAutoSet(true);
+        if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
+        if ((action & SCOPE_UI_SETTINGS) != 0U) SetEvent("参数修改");
+        if ((action & SCOPE_UI_MENU) != 0U) SetEvent(app.view.ui.menu_open ? "菜单暂停" : "返回");
     }
-    if (settings_allowed && (events->short_press & INPUT_KEY_ENC) != 0U)
-    {
-        app.view.test_selected = !app.view.test_selected;
-        SetEvent(app.view.test_selected ? "SELECT TEST" : "SELECT RATE");
-    }
-
-    if (!IsCapturing() && !app.start_pending && app.afe != AFE_FAULT)
-    {
-        if ((events->long_press & INPUT_KEY_ENC) != 0U) SetEvent("MENU LATER");
-        if (((events->short_press | events->long_press) & INPUT_KEY_AUTO) != 0U) SetEvent("AUTO LATER");
-        if ((events->long_press & INPUT_KEY_RUN) != 0U) SetEvent("RUN LONG RESERVED");
-    }
-    if ((events->short_press & INPUT_KEY_RUN) != 0U) OnRun();
+    if ((action & SCOPE_UI_RUN) != 0U) OnRun();
+    else if ((action & SCOPE_UI_AUTOSET) != 0U) StartAutoSet();
+    RefreshPhase();
 }
 
-/* 显示任务一次只推进一小段；与采集互斥。第一次完整发送后才点亮背光。 */
+/* 绘图读取冻结帧，只在 SPI 空闲时重算列缓存；运行中的旧图只作屏幕预览。 */
 static void PollDisplay(void)
 {
-    if (app.display == DISPLAY_FIRST_FRAME || app.display == DISPLAY_STATUS_FRAME)
+    if (app.display == DISPLAY_FIRST || app.display == DISPLAY_UPDATE)
     {
         HAL_StatusTypeDef status = ScopeView_Poll();
         if (status == HAL_BUSY) return;
-        if (status != HAL_OK)
-        {
-            DisplayFault("pixel DMA", status);
-            return;
-        }
-        if (app.display == DISPLAY_FIRST_FRAME)
+        if (status != HAL_OK) { DisplayFault("pixel DMA", status); return; }
+        if (app.display == DISPLAY_FIRST)
         {
             Board_SetBacklight(true);
-            Log("LCD first frame sent in %lu ms; MADCTL=68 SPI=9MHz\r\n",
-                (unsigned long)(HAL_GetTick() - app.frame_started));
+            Log("LCD first frame sent in %lu ms; MADCTL=68 SPI=9MHz\r\n", (unsigned long)(HAL_GetTick() - app.display_started));
         }
+        else if ((app.display_regions & SCOPE_VIEW_PLOT) != 0U) app.last_draw_ms = HAL_GetTick() - app.display_started;
         app.display = DISPLAY_IDLE;
     }
-
-    if (app.display == DISPLAY_IDLE && app.status_dirty)
+    if (app.display != DISPLAY_IDLE || app.dirty == 0U) return;
+    if (app.rebuild_wave)
     {
-        HAL_StatusTypeDef status = ScopeView_BeginStatus(&app.view);
-        if (status != HAL_OK)
+        const ScopeFrame *frame = ScopeCapture_GetFrame();
+        if (frame != NULL && frame->reason != SCOPE_FRAME_PROBE && app.afe != AFE_FAULT)
         {
-            DisplayFault("status window", status);
-            return;
+            if (!ScopeView_PrepareFrame(frame, &app.view.settings)) { DisplayFault("wave", HAL_ERROR); return; }
         }
-        app.display = DISPLAY_STATUS_FRAME;
-        app.status_dirty = false;
+        else
+        {
+            /* 当前没有冻结 raw 时不能对旧列重缩放；清除旧波形及测量，下一帧重新建立。 */
+            ScopeView_ClearWave(); app.view.has_frame = false; app.dirty |= SCOPE_VIEW_MEAS;
+        }
+        app.rebuild_wave = false;
+        app.dirty |= SCOPE_VIEW_PLOT;
     }
+    app.display_regions = app.dirty;
+    app.display_started = HAL_GetTick();
+    HAL_StatusTypeDef status = ScopeView_BeginUpdate(&app.view, app.display_regions);
+    if (status != HAL_OK) { DisplayFault("update", status); return; }
+    app.dirty = 0U;
+    app.display = DISPLAY_UPDATE;
 }
 
-/* 先给用户送出 ARM 状态，并确认所有 SPI DMA 已完成。接下来先释放旧帧，
-   再打印一次 ARM 日志，然后才能让 ADC DMA 接管缓冲。 */
 static bool TryStartCapture(void)
 {
-    if (!app.start_pending || app.afe != AFE_READY || app.display != DISPLAY_IDLE || app.status_dirty)
-        return false;
-
-    app.start_pending = false;
+    if ((!app.run_requested && !app.autoset_active) || app.view.ui.menu_open || app.afe != AFE_READY ||
+        app.display != DISPLAY_IDLE || app.dirty != 0U || ScopeCapture_IsActive()) return false;
+    ScopeTimebase tb;
+    if (!ScopeSettings_ResolveTimebase(&app.view.settings, &tb))
+    { ScopeCapture_Abort(); CaptureFault("timebase"); return false; }
     if (ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY && ScopeCapture_Release() != HAL_OK)
-    {
-        CaptureFault("release");
-        return false;
-    }
-    uint32_t target = app.view.wrap_test ? WRAP_TEST_TARGET : SCOPE_FRAME_SAMPLE_COUNT;
-    Log("ARM fs=%lu mode=%s target=%lu\r\n", (unsigned long)app.view.rate_hz,
-        app.view.wrap_test ? "WRAP" : "NORMAL", (unsigned long)target);
-    if (ScopeCapture_Arm(app.view.rate_hz, target) != HAL_OK)
-    {
-        ScopeCapture_Abort();
-        CaptureFault("arm");
-        return false;
-    }
+    { CaptureFault("release"); return false; }
+    /* 只有这里布防，使用同一份解析后的时基、采样率与显示间隔，菜单确认不直接改 TIM3。 */
+    ScopeCaptureConfig config = {.sample_rate_hz = app.autoset_active ? ScopeAutoSet_Rate(&app.autoset) : tb.sample_rate_hz,
+        .time_div_us = app.autoset_active ? 0U : tb.us_per_div,
+        .visible_intervals = app.autoset_active ? SCOPE_FRAME_SAMPLE_COUNT - 1U : tb.intervals,
+        .trigger = app.view.settings.trigger, .calibration = app.calibration, .free_probe = app.autoset_active};
+    Log("ARM mode=%s fs=%lu t_us=%lu edge=%s level_mv=%ld hyst_mv=%u probe=%u fs_policy=%s\r\n",
+        ScopeSettings_ModeName(config.trigger.mode), (unsigned long)config.sample_rate_hz, (unsigned long)config.time_div_us,
+        ScopeSettings_EdgeName(config.trigger.edge), (long)config.trigger.level_mv, (unsigned)config.trigger.hysteresis_mv, (unsigned)config.free_probe,
+        app.view.settings.rate_index == SCOPE_RATE_AUTO ? "AUTO" : "FIXED");
+    if (ScopeCapture_Arm(&config) != HAL_OK) { ScopeCapture_Abort(); CaptureFault("arm"); return false; }
     return true;
 }
 
@@ -403,25 +435,22 @@ static void Heartbeat(uint32_t now)
 {
     if ((uint32_t)(now - app.last_heartbeat) < HEARTBEAT_MS) return;
     app.last_heartbeat = now;
-    const char *afe = app.afe == AFE_READY ? "READY" : app.afe == AFE_FAULT ? "OFF" : "WAIT";
-    const char *adc = ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY ? "HOLD" :
-                      ScopeCapture_GetState() == SCOPE_CAPTURE_ERROR ? "ERR" : "IDLE";
-    Log("STAGE2 AFE=%s ADC=%s fs=%lu mode=%s n=%u cap_err=%lu continuity=%lu uart_err=%lu\r\n",
-        afe, adc, (unsigned long)app.view.rate_hz, app.view.wrap_test ? "WRAP" : "NORMAL",
-        (unsigned int)app.view.frame_count, (unsigned long)app.capture_errors,
-        (unsigned long)app.continuity_errors, (unsigned long)app.uart_errors);
+    const ScopeCaptureDiagnostics *d = ScopeCapture_GetDiagnostics();
+    Log("STAGE5 AFE=%s run=%u mode=%s cap_err=%lu overrun=%lu continuity=%lu cancel=%lu uart_err=%lu draw_ms=%lu\r\n",
+        app.afe == AFE_READY ? "READY" : app.afe == AFE_FAULT ? "OFF" : "WAIT", (unsigned)app.run_requested,
+        ScopeSettings_ModeName(app.view.settings.trigger.mode), (unsigned long)app.capture_errors,
+        (unsigned long)d->overruns, (unsigned long)d->continuity_losses, (unsigned long)d->cancelled,
+        (unsigned long)app.uart_errors, (unsigned long)app.last_draw_ms);
 }
 
-/* 裸机主循环：活跃采集路径只推进采集和输入，停采/冻结后才允许显示与日志。
-   这也为后续 500 kSa/s 的逐批触发检测预留了主循环时间。 */
 void ScopeApp_Poll(void)
 {
     PollCapture();
     uint32_t now = HAL_GetTick();
     InputEvents events;
     if (app.input_ok && Input_Poll(now, &events)) ProcessInput(&events);
-
-    if (IsCapturing()) return;
+    /* 包括停止确认的几毫秒，也不启动 SPI 绘制或串口阻塞发送。 */
+    if (ScopeCapture_IsActive()) return;
     PollAfe(now);
     PollDisplay();
     if (TryStartCapture()) return;
