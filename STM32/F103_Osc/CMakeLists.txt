@@ -54,6 +54,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/Src/scope_trigger.c
     App/Src/scope_capture.c
     App/Src/scope_measure.c
+    App/Src/scope_zero.c
+    App/Src/scope_cal_store.c
+    App/Src/scope_cal_flash.c
     App/Src/scope_ui.c
     App/Src/scope_autoset.c
     App/Src/scope_view.c
@@ -81,6 +84,10 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
+
+# 链接脚本含专用 Flash 校准页；脚本变化必须触发重新链接。
+set_property(TARGET ${CMAKE_PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/STM32F103xx_FLASH.ld")
 
 # 链接完成后从本次生成的 ELF 转换烧录文件，避免误用上一次构建的 HEX/BIN。
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD

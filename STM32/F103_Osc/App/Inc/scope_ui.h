@@ -25,7 +25,8 @@ enum
     SCOPE_UI_SETTINGS = 1U << 3,
     SCOPE_UI_RUN      = 1U << 4,
     SCOPE_UI_AUTOSET  = 1U << 5,
-    SCOPE_UI_MENU     = 1U << 6
+    SCOPE_UI_MENU     = 1U << 6,
+    SCOPE_UI_ZERO     = 1U << 7  /* 长按 RUN 请求零点校准；本模块不写 Flash。 */
 };
 
 void ScopeUi_Init(ScopeUi *ui);

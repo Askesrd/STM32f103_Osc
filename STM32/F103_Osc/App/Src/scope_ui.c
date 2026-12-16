@@ -113,6 +113,8 @@ uint32_t ScopeUi_HandleEvents(ScopeUi *ui, ScopeSettings *settings, const InputE
         return action | SCOPE_UI_STATUS | SCOPE_UI_PLOT;
     }
     if (ui->menu_open) return action | InMenu(ui, settings, events);
+    /* 主界面长按 RUN 只请求确认窗口，不同时改设置、不直接校准。 */
+    if ((events->long_press & INPUT_KEY_RUN) != 0U) return action | SCOPE_UI_ZERO;
 
     if ((events->short_press & INPUT_KEY_ENC) != 0U)
     {
@@ -122,6 +124,6 @@ uint32_t ScopeUi_HandleEvents(ScopeUi *ui, ScopeSettings *settings, const InputE
     if (events->encoder_steps != 0) action |= StepField(ui, settings, events->encoder_steps);
     if ((events->short_press & INPUT_KEY_AUTO) != 0U) action |= SCOPE_UI_AUTOSET;
     if ((events->short_press & INPUT_KEY_RUN) != 0U) action |= SCOPE_UI_RUN;
-    /* AUTO / RUN 长按保留；触发模式只在设置菜单中手动选择。 */
+    /* AUTO 长按保留；触发模式只在设置菜单中手动选择。 */
     return action;
 }

@@ -72,7 +72,8 @@ uint8_t ScopeSettings_HystIndex(uint16_t mv)
 ScopeCalibration ScopeCalibration_Nominal(void)
 {
     /* 3.3 V / 4096 / 0.25 = 3222.656 uV/码，四舍五入为 3223。 */
-    return (ScopeCalibration){.zero_raw = 2048U, .uv_per_code = 3223U, .calibrated = false};
+    return (ScopeCalibration){.zero_raw = SCOPE_NOMINAL_ZERO_RAW, .uv_per_code = SCOPE_NOMINAL_UV_PER_CODE,
+        .calibrated = false, .zero_calibrated = false};
 }
 
 bool ScopeCalibration_IsValid(const ScopeCalibration *cal)

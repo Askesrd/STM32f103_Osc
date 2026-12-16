@@ -7,6 +7,8 @@
 #include "scope_view.h"
 #include "scope_capture.h"
 #include "scope_autoset.h"
+#include "scope_zero.h"
+#include "scope_cal_flash.h"
 #include "spi.h"
 #include "usart.h"
 #include <stdarg.h>
@@ -30,14 +32,18 @@ static struct
     bool resume_before_autoset;
     bool rebuild_wave;
     bool capture_fault_reported;
+    bool zero_prompt_shown;   /* 必须先实际显示确认窗口，再接受新的 ENC 按压。 */
+    bool zero_confirm_pressed;
     uint8_t dirty;
     uint8_t display_regions;
     uint8_t consecutive_drops;
     DisplayState display;
+    ScopeZeroViewPhase display_zero_phase; /* 正在进行的绘图任务所使用的校准阶段。 */
     AfeState afe;
     ScopeViewStatus view; /* 主界面设置和 UI 的唯一可变模型。 */
     ScopeCalibration calibration;
     ScopeAutoSet autoset;
+    ScopeZeroCal zero;
     uint32_t display_started;
     uint32_t afe_started;
     uint32_t last_heartbeat;
@@ -86,6 +92,7 @@ static void RefreshPhase(void)
     ScopeViewPhase phase;
     if (app.afe == AFE_FAULT) phase = VIEW_ERROR;
     else if (app.afe != AFE_READY) phase = VIEW_POWER_WAIT;
+    else if (app.view.zero_phase != ZERO_VIEW_NONE) phase = VIEW_ZERO;
     else if (app.autoset_active) phase = VIEW_AUTOSET;
     else if (app.run_requested && !app.view.ui.menu_open) phase = VIEW_RUNNING;
     else phase = app.view.has_frame ? VIEW_HOLD : VIEW_READY;
@@ -102,6 +109,11 @@ static void CaptureFault(const char *where)
     if (ScopeCapture_IsActive()) ScopeCapture_Abort();
     app.run_requested = false;
     app.autoset_active = false;
+    if (app.view.zero_phase != ZERO_VIEW_NONE)
+    {
+        app.view.zero_phase = ZERO_VIEW_FAILED;
+        app.view.zero_result = SCOPE_ZERO_CAPTURE;
+    }
     Board_SetAfeEnabled(false);
     app.afe = AFE_FAULT;
     app.view.afe_on = false;
@@ -139,13 +151,22 @@ void ScopeApp_Init(void)
     ScopeSettings_Default(&app.view.settings);
     ScopeUi_Init(&app.view.ui);
     app.calibration = ScopeCalibration_Nominal();
+    uint16_t stored_zero;
+    if (ScopeCalFlash_Load(&stored_zero) && ScopeZero_IsPlausible(stored_zero))
+    {
+        app.calibration.zero_raw = stored_zero;
+        app.calibration.zero_calibrated = true;
+    }
     app.view.calibrated = app.calibration.calibrated;
+    app.view.zero_calibrated = app.calibration.zero_calibrated;
     SetEvent("电源等待");
-    Log("\r\nBOOT F103_Osc stage5-fs; AFE=OFF ADC=OFF SYSCLK=%lu\r\n", (unsigned long)HAL_RCC_GetSysClockFreq());
+    Log("\r\nBOOT F103_Osc stage5-zero; AFE=OFF ADC=OFF SYSCLK=%lu\r\n", (unsigned long)HAL_RCC_GetSysClockFreq());
+    Log("ZERO LOAD source=%s n0=%u gain_uv=%lu\r\n", app.calibration.zero_calibrated ? "FLASH" : "NOMINAL",
+        (unsigned)app.calibration.zero_raw, (unsigned long)app.calibration.uv_per_code);
     if (ScopeCapture_Init() == HAL_OK)
     {
         app.afe = AFE_POWER_WAIT;
-        Log("ADC CAL OK; ring=4096 frame=2048 pre=512; UNCAL nominal\r\n");
+        Log("ADC CAL OK; ring=4096 frame=2048 pre=512; external gain nominal\r\n");
     }
     else CaptureFault("init");
     Board_PrepareLcd();
@@ -183,7 +204,7 @@ static void PollAfe(uint32_t now)
     {
         app.afe = AFE_READY;
         SetEvent("准备就绪"); RefreshPhase();
-        Log("STAGE5 READY; RUN start/stop, AUTO autoset, ENC select/edit, long menu (MODE/FS)\r\n");
+        Log("STAGE5 READY; RUN start/stop long zero, AUTO autoset, ENC select/edit long menu\r\n");
     }
 }
 
@@ -216,10 +237,12 @@ static void LogFrame(const ScopeFrame *frame, const ScopeCaptureStats *stats, co
             ScopeSettings_EdgeName(frame->trigger.edge), (long)frame->trigger.level_mv, (unsigned)frame->band.low,
             (unsigned)frame->band.high, (unsigned)ScopeFrame_GetSample(frame, SCOPE_PRETRIGGER_COUNT - 1U),
             (unsigned)ScopeFrame_GetSample(frame, SCOPE_PRETRIGGER_COUNT), U64(stats->target_written, target));
-    Log("MEAS vmin_mv=%ld vmax_mv=%ld vpp_mv=%lu avg_mv=%ld f_mhz=%lu valid=%u cycles=%u raw=%u/%u/%u ovr=%u UNCAL\r\n",
+    Log("MEAS vmin_mv=%ld vmax_mv=%ld vpp_mv=%lu avg_mv=%ld f_mhz=%lu valid=%u cycles=%u raw=%u/%u/%u ovr=%u n0=%u %s\r\n",
         (long)m->min_mv, (long)m->max_mv, (unsigned long)m->vpp_mv, (long)m->mean_mv,
         (unsigned long)m->frequency_mhz, (unsigned)m->frequency_valid, (unsigned)m->periods,
-        (unsigned)m->raw_min, (unsigned)m->raw_mean, (unsigned)m->raw_max, (unsigned)m->clipped);
+        (unsigned)m->raw_min, (unsigned)m->raw_mean, (unsigned)m->raw_max, (unsigned)m->clipped,
+        (unsigned)frame->calibration.zero_raw,
+        frame->calibration.calibrated ? "CAL" : frame->calibration.zero_calibrated ? "ZCAL" : "UNCAL");
     Log("TIMING valid=%u us=%lu sps=%lu ht=%lu tc=%lu scanned=%s lag=%lu retry=%lu overrun=%lu draw_ms=%lu period_ms=%lu\r\n",
         (unsigned)stats->timing_valid, (unsigned long)stats->elapsed_us, (unsigned long)observed,
         (unsigned long)(epochs / 2U + (epochs & 1U)), (unsigned long)(epochs / 2U), U64(stats->scanned, scanned),
@@ -227,14 +250,48 @@ static void LogFrame(const ScopeFrame *frame, const ScopeCaptureStats *stats, co
         (unsigned long)app.last_draw_ms, (unsigned long)frame_interval);
 }
 
+static void ZeroFailed(ScopeZeroResult result)
+{
+    app.view.zero_phase = ZERO_VIEW_FAILED;
+    app.view.zero_result = result;
+    app.run_requested = false;
+    app.dirty |= SCOPE_VIEW_ALL;
+    SetEvent("校准失败");
+    RefreshPhase();
+    Log("ZERO FAIL reason=%s kept=%u\r\n", ScopeZero_ResultName(result), (unsigned)app.calibration.zero_raw);
+}
+
+/* 探测帧只统计 raw，不用旧零码计算校准结果，也不当成普通显示帧。 */
+static void ReportZeroProbe(const ScopeFrame *frame)
+{
+    ScopeZeroResult result = ScopeZero_Accept(&app.zero, frame);
+    Log("ZERO FRAME accepted=%u/%u raw=%u/%u/%u result=%s\r\n",
+        (unsigned)app.zero.frames, (unsigned)SCOPE_ZERO_FRAME_COUNT,
+        (unsigned)app.zero.last_min, (unsigned)app.zero.last_mean, (unsigned)app.zero.last_max,
+        ScopeZero_ResultName(result));
+    if (ScopeCapture_Release() != HAL_OK) { CaptureFault("zero release"); return; }
+    app.view.zero_frames = app.zero.frames;
+    app.dirty |= SCOPE_VIEW_PLOT;
+    if (result == SCOPE_ZERO_MORE) return;
+    if (result != SCOPE_ZERO_DONE) { ZeroFailed(result); return; }
+    /* 先结束采集，再交给主循环保存；此轮输入仍有机会取消，而不是回调里直接擦写。 */
+    app.view.zero_new_raw = app.zero.zero_raw;
+    app.view.zero_phase = ZERO_VIEW_SAVE;
+    SetEvent("保存零点");
+}
+
 static void ReportFrame(void)
 {
     const ScopeFrame *frame = ScopeCapture_GetFrame();
     const ScopeCaptureStats *stats = ScopeCapture_GetStats();
     ScopeMeasurements result;
-    if (frame == NULL || stats == NULL || !ScopeMeasure_Compute(frame, &result))
-    { ScopeCapture_Abort(); CaptureFault("frame/measure"); return; }
+    if (frame == NULL || stats == NULL)
+    { ScopeCapture_Abort(); CaptureFault("frame"); return; }
     app.consecutive_drops = 0U;
+    if (app.view.zero_phase == ZERO_VIEW_COLLECT && frame->reason == SCOPE_FRAME_PROBE)
+    { ReportZeroProbe(frame); return; }
+    if (!ScopeMeasure_Compute(frame, &result))
+    { ScopeCapture_Abort(); CaptureFault("frame/measure"); return; }
     if (frame->reason == SCOPE_FRAME_PROBE)
     {
         if (app.autoset_active)
@@ -271,6 +328,7 @@ static void ReportFrame(void)
     app.view.frame_edge = frame->trigger.edge;
     app.view.frame_level_mv = frame->trigger.level_mv;
     app.view.calibrated = frame->calibration.calibrated;
+    app.view.zero_calibrated = frame->calibration.zero_calibrated;
     app.view.has_frame = true;
     app.rebuild_wave = true;
     app.dirty |= SCOPE_VIEW_PLOT | SCOPE_VIEW_MEAS;
@@ -300,7 +358,11 @@ static void PollCapture(void)
             ++app.consecutive_drops;
             Log("DROP overrun=%lu continuity=%lu last_adc=0x%lX consecutive=%u\r\n", (unsigned long)diag->overruns,
                 (unsigned long)diag->continuity_losses, (unsigned long)diag->last_adc_faults, (unsigned)app.consecutive_drops);
-            if (app.consecutive_drops >= DROP_LIMIT)
+            if (app.view.zero_phase == ZERO_VIEW_COLLECT)
+            {
+                ZeroFailed(SCOPE_ZERO_CAPTURE);
+            }
+            else if (app.consecutive_drops >= DROP_LIMIT)
             {
                 app.run_requested = false; app.autoset_active = false; SetEvent("溢出停止");
             }
@@ -317,6 +379,102 @@ static void CancelAutoSet(bool resume)
     app.run_requested = resume && app.resume_before_autoset;
     if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
     SetEvent("取消自动");
+}
+
+static void RequestZero(void)
+{
+    if (app.afe != AFE_READY || app.display == DISPLAY_FAULT || app.view.ui.menu_open) return;
+    CancelAutoSet(false);
+    app.run_requested = false;
+    if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
+    app.view.zero_phase = ZERO_VIEW_CONFIRM;
+    app.view.zero_result = SCOPE_ZERO_MORE;
+    app.view.zero_old_raw = app.calibration.zero_raw;
+    app.view.zero_new_raw = app.calibration.zero_raw;
+    app.view.zero_frames = 0U;
+    app.zero_prompt_shown = false;
+    app.zero_confirm_pressed = false;
+    app.dirty |= SCOPE_VIEW_ALL;
+    SetEvent("零点校准");
+    RefreshPhase();
+}
+
+static void BeginZeroCollect(void)
+{
+    /* 确认窗口已显示、旧采集应已停稳。释放旧帧，避免用新零点重标历史波形。 */
+    if (ScopeCapture_IsActive()) return;
+    if (ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY && ScopeCapture_Release() != HAL_OK)
+    { CaptureFault("zero old frame"); return; }
+    ScopeZero_Begin(&app.zero);
+    app.consecutive_drops = 0U;
+    app.view.has_frame = false;
+    app.rebuild_wave = true;
+    app.view.zero_phase = ZERO_VIEW_COLLECT;
+    app.view.zero_frames = 0U;
+    app.dirty |= SCOPE_VIEW_ALL;
+    SetEvent("校准采样");
+    RefreshPhase();
+}
+
+static void ExitZero(bool cancelled)
+{
+    if (ScopeCapture_IsActive()) ScopeCapture_Cancel();
+    app.view.zero_phase = ZERO_VIEW_NONE;
+    app.zero_confirm_pressed = false;
+    app.zero_prompt_shown = false;
+    app.run_requested = false; /* 退出后也保持停止，等用户移除短接再按 RUN。 */
+    app.dirty |= SCOPE_VIEW_ALL;
+    if (cancelled) SetEvent("校准取消");
+    RefreshPhase();
+}
+
+/* 校准窗口独占输入。必须是在本次窗口显示后新按下并短按释放的 ENC 才确认。 */
+static void ProcessZeroInput(const InputEvents *events)
+{
+    if (app.view.ui.held_keys != events->held)
+    {
+        app.view.ui.held_keys = events->held;
+        app.dirty |= SCOPE_VIEW_FOOTER;
+    }
+    bool cancel = (events->long_press & (INPUT_KEY_ENC | INPUT_KEY_RUN)) != 0U ||
+                  (events->short_press & INPUT_KEY_RUN) != 0U;
+    bool short_enc = (events->short_press & INPUT_KEY_ENC) != 0U;
+    if (app.view.zero_phase == ZERO_VIEW_SUCCESS || app.view.zero_phase == ZERO_VIEW_FAILED)
+    {
+        if (short_enc || cancel) ExitZero(false);
+        return;
+    }
+    if (cancel) { ExitZero(true); return; }
+    if (app.view.zero_phase == ZERO_VIEW_CONFIRM && app.zero_prompt_shown)
+    {
+        if ((events->pressed & INPUT_KEY_ENC) != 0U) app.zero_confirm_pressed = true;
+        if (short_enc && app.zero_confirm_pressed) BeginZeroCollect();
+        if ((events->released & INPUT_KEY_ENC) != 0U || short_enc) app.zero_confirm_pressed = false;
+    }
+}
+
+/* 固件 Flash 擦写可能使 CPU 暂停：仅当 ADC 与 LCD DMA 均空闲且显示任务完成时保存。
+   保存回读成功之后才更新当前校准，失败保留旧值。 */
+static bool TrySaveZero(void)
+{
+    if (app.view.zero_phase != ZERO_VIEW_SAVE || app.display != DISPLAY_IDLE || app.dirty != 0U) return false;
+    if (ScopeCapture_GetState() != SCOPE_CAPTURE_IDLE || AdcAcq_GetState() != ADC_ACQ_IDLE)
+    { CaptureFault("zero storage state"); return true; }
+    if (!ScopeCalFlash_Save(app.zero.zero_raw)) { ZeroFailed(SCOPE_ZERO_STORAGE); return true; }
+    app.calibration.zero_raw = app.zero.zero_raw;
+    app.calibration.zero_calibrated = true;
+    app.view.zero_calibrated = true;
+    app.view.calibrated = app.calibration.calibrated;
+    app.view.zero_phase = ZERO_VIEW_SUCCESS;
+    app.view.zero_result = SCOPE_ZERO_DONE;
+    app.dirty |= SCOPE_VIEW_ALL;
+    SetEvent("校准已保存");
+    Log("ZERO SAVE OK old=%u new=%u frames=%u samples=%lu gain_uv=%lu\r\n",
+        (unsigned)app.view.zero_old_raw, (unsigned)app.calibration.zero_raw, (unsigned)app.zero.frames,
+        (unsigned long)(SCOPE_ZERO_FRAME_COUNT * SCOPE_FRAME_SAMPLE_COUNT),
+        (unsigned long)app.calibration.uv_per_code);
+    RefreshPhase();
+    return true;
 }
 
 static void StartAutoSet(void)
@@ -349,9 +507,11 @@ static void OnRun(void)
 static void ProcessInput(const InputEvents *events)
 {
     if (app.afe == AFE_FAULT) return;
+    if (app.view.zero_phase != ZERO_VIEW_NONE) { ProcessZeroInput(events); return; }
     uint8_t old_vdiv = app.view.settings.vdiv_index;
     int32_t old_y = app.view.settings.y_offset_mv;
     uint32_t action = ScopeUi_HandleEvents(&app.view.ui, &app.view.settings, events);
+    if ((action & SCOPE_UI_ZERO) != 0U) { RequestZero(); return; }
     if ((action & SCOPE_UI_STATUS) != 0U) app.dirty |= SCOPE_VIEW_HEADER | SCOPE_VIEW_FOOTER;
     if ((action & SCOPE_UI_PLOT) != 0U) app.dirty |= SCOPE_VIEW_PLOT;
     if (old_vdiv != app.view.settings.vdiv_index || old_y != app.view.settings.y_offset_mv)
@@ -382,7 +542,12 @@ static void PollDisplay(void)
             Board_SetBacklight(true);
             Log("LCD first frame sent in %lu ms; MADCTL=68 SPI=9MHz\r\n", (unsigned long)(HAL_GetTick() - app.display_started));
         }
-        else if ((app.display_regions & SCOPE_VIEW_PLOT) != 0U) app.last_draw_ms = HAL_GetTick() - app.display_started;
+        else if ((app.display_regions & SCOPE_VIEW_PLOT) != 0U)
+        {
+            app.last_draw_ms = HAL_GetTick() - app.display_started;
+            if (app.display_zero_phase == ZERO_VIEW_CONFIRM && app.view.zero_phase == ZERO_VIEW_CONFIRM)
+                app.zero_prompt_shown = true;
+        }
         app.display = DISPLAY_IDLE;
     }
     if (app.display != DISPLAY_IDLE || app.dirty == 0U) return;
@@ -402,6 +567,7 @@ static void PollDisplay(void)
         app.dirty |= SCOPE_VIEW_PLOT;
     }
     app.display_regions = app.dirty;
+    app.display_zero_phase = app.view.zero_phase;
     app.display_started = HAL_GetTick();
     HAL_StatusTypeDef status = ScopeView_BeginUpdate(&app.view, app.display_regions);
     if (status != HAL_OK) { DisplayFault("update", status); return; }
@@ -411,7 +577,9 @@ static void PollDisplay(void)
 
 static bool TryStartCapture(void)
 {
-    if ((!app.run_requested && !app.autoset_active) || app.view.ui.menu_open || app.afe != AFE_READY ||
+    bool zero = app.view.zero_phase == ZERO_VIEW_COLLECT;
+    if ((!app.run_requested && !app.autoset_active && !zero) ||
+        (app.view.zero_phase != ZERO_VIEW_NONE && !zero) || app.view.ui.menu_open || app.afe != AFE_READY ||
         app.display != DISPLAY_IDLE || app.dirty != 0U || ScopeCapture_IsActive()) return false;
     ScopeTimebase tb;
     if (!ScopeSettings_ResolveTimebase(&app.view.settings, &tb))
@@ -419,11 +587,19 @@ static bool TryStartCapture(void)
     if (ScopeCapture_GetState() == SCOPE_CAPTURE_FRAME_READY && ScopeCapture_Release() != HAL_OK)
     { CaptureFault("release"); return false; }
     /* 只有这里布防，使用同一份解析后的时基、采样率与显示间隔，菜单确认不直接改 TIM3。 */
-    ScopeCaptureConfig config = {.sample_rate_hz = app.autoset_active ? ScopeAutoSet_Rate(&app.autoset) : tb.sample_rate_hz,
-        .time_div_us = app.autoset_active ? 0U : tb.us_per_div,
-        .visible_intervals = app.autoset_active ? SCOPE_FRAME_SAMPLE_COUNT - 1U : tb.intervals,
-        .trigger = app.view.settings.trigger, .calibration = app.calibration, .free_probe = app.autoset_active};
-    Log("ARM mode=%s fs=%lu t_us=%lu edge=%s level_mv=%ld hyst_mv=%u probe=%u fs_policy=%s\r\n",
+    bool probe = zero || app.autoset_active;
+    ScopeCaptureConfig config = {.sample_rate_hz = zero ? SCOPE_ZERO_RATE_HZ : app.autoset_active ? ScopeAutoSet_Rate(&app.autoset) : tb.sample_rate_hz,
+        .time_div_us = probe ? 0U : tb.us_per_div,
+        .visible_intervals = probe ? SCOPE_FRAME_SAMPLE_COUNT - 1U : tb.intervals,
+        .trigger = app.view.settings.trigger, .calibration = app.calibration, .free_probe = probe};
+    if (zero)
+    {
+        config.trigger = (ScopeTriggerSettings){.level_mv = 0, .hysteresis_mv = 20U,
+            .mode = SCOPE_MODE_AUTO, .edge = SCOPE_EDGE_RISING};
+        Log("ZERO ARM frame=%u/%u fs=%lu\r\n", (unsigned)app.zero.frames + 1U,
+            (unsigned)SCOPE_ZERO_FRAME_COUNT, (unsigned long)config.sample_rate_hz);
+    }
+    else Log("ARM mode=%s fs=%lu t_us=%lu edge=%s level_mv=%ld hyst_mv=%u probe=%u fs_policy=%s\r\n",
         ScopeSettings_ModeName(config.trigger.mode), (unsigned long)config.sample_rate_hz, (unsigned long)config.time_div_us,
         ScopeSettings_EdgeName(config.trigger.edge), (long)config.trigger.level_mv, (unsigned)config.trigger.hysteresis_mv, (unsigned)config.free_probe,
         app.view.settings.rate_index == SCOPE_RATE_AUTO ? "AUTO" : "FIXED");
@@ -453,6 +629,7 @@ void ScopeApp_Poll(void)
     if (ScopeCapture_IsActive()) return;
     PollAfe(now);
     PollDisplay();
+    if (TrySaveZero()) return;
     if (TryStartCapture()) return;
     Heartbeat(HAL_GetTick());
 }

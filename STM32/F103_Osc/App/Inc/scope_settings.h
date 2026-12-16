@@ -12,6 +12,8 @@
 #define SCOPE_HYST_COUNT 5U
 #define SCOPE_INPUT_LIMIT_MV 5000
 #define SCOPE_Y_LIMIT_MV 10000
+#define SCOPE_NOMINAL_ZERO_RAW 2048U
+#define SCOPE_NOMINAL_UV_PER_CODE 3223U
 
 typedef enum { SCOPE_MODE_AUTO, SCOPE_MODE_NORMAL, SCOPE_MODE_SINGLE } ScopeTriggerMode;
 /* 这里的方向始终指外部 VIN；前端反相，由触发模块解释 raw 方向。 */
@@ -26,12 +28,13 @@ typedef struct
 } ScopeTriggerSettings;
 
 /* 统一的输入换算：Vin = (zero_raw - raw) * uv_per_code（微伏）。
-   阶段 5 仅使用名义参数；后续校准将提供独立实测参数。 */
+   zero_calibrated 表示已短地校零；calibrated 保留给未来完整零点/增益校准。 */
 typedef struct
 {
     uint16_t zero_raw;
     uint32_t uv_per_code;
     bool calibrated;
+    bool zero_calibrated;
 } ScopeCalibration;
 
 typedef struct

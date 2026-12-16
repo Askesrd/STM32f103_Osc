@@ -3,8 +3,10 @@
 
 #include "scope_measure.h"
 #include "scope_ui.h"
+#include "scope_zero.h"
 
-typedef enum { VIEW_POWER_WAIT, VIEW_READY, VIEW_RUNNING, VIEW_HOLD, VIEW_AUTOSET, VIEW_ERROR } ScopeViewPhase;
+typedef enum { VIEW_POWER_WAIT, VIEW_READY, VIEW_RUNNING, VIEW_HOLD, VIEW_AUTOSET, VIEW_ZERO, VIEW_ERROR } ScopeViewPhase;
+typedef enum { ZERO_VIEW_NONE, ZERO_VIEW_CONFIRM, ZERO_VIEW_COLLECT, ZERO_VIEW_SAVE, ZERO_VIEW_SUCCESS, ZERO_VIEW_FAILED } ScopeZeroViewPhase;
 
 typedef struct
 {
@@ -14,6 +16,11 @@ typedef struct
     bool afe_on;
     bool has_frame;
     bool calibrated;
+    bool zero_calibrated;
+    ScopeZeroViewPhase zero_phase; /* 校准确认、进度、保存及结果窗口。 */
+    ScopeZeroResult zero_result;
+    uint8_t zero_frames;
+    uint16_t zero_old_raw, zero_new_raw;
     ScopeMeasurements measurement;
     uint32_t frame_sequence;
     uint32_t frame_rate_hz;

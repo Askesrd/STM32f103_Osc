@@ -61,6 +61,7 @@ typedef struct
     char time_text[20], vdiv_text[16], y_text[18], level_text[18], rate_text[16];
     char vpp_text[20], avg_text[20], min_text[20], max_text[20], freq_text[20], frame_text[64];
     char menu_value[24], rate_option_text[16], hyst_text[16], overrun_text[20];
+    char zero_progress[16], zero_codes[24];
 } ViewJob;
 
 static ViewJob job;
@@ -305,6 +306,7 @@ static const char *PhaseText(void)
         case VIEW_RUNNING:    return "RUN";
         case VIEW_HOLD:       return "HOLD";
         case VIEW_AUTOSET:    return "SET";
+        case VIEW_ZERO:       return "ZERO";
         default:              return "ERR";
     }
 }
@@ -351,6 +353,60 @@ static void RenderMenu(void)
     DrawLabel(48U, 153U, "短按确认 长按返回", COLOR_MUTED);
 }
 
+/* 校准确认与结果窗口位于波形区，和菜单一样使用现有的四行条带。 */
+static void RenderZero(void)
+{
+    ScopeZeroViewPhase phase = job.status.zero_phase;
+    if (phase == ZERO_VIEW_NONE) return;
+    FillRect(36U, 28U, 248U, 144U, COLOR_AXIS);
+    FillRect(38U, 30U, 244U, 140U, COLOR_PANEL);
+    DrawLabel(48U, 39U, "零点校准", COLOR_CYAN);
+    if (phase == ZERO_VIEW_CONFIRM)
+    {
+        DrawLabel(48U, 61U, "先断开 BNC 信号源", COLOR_AMBER);
+        DrawLabel(48U, 82U, "VIN 短接 GND", COLOR_WHITE);
+        DrawLabel(48U, 109U, "短按 ENC 确认", COLOR_CYAN);
+        DrawLabel(48U, 135U, "长按 ENC 取消", COLOR_MUTED);
+    }
+    else if (phase == ZERO_VIEW_COLLECT)
+    {
+        DrawLabel(48U, 61U, "保持 VIN 短接", COLOR_WHITE);
+        DrawLabel(48U, 85U, "正在采样", COLOR_CYAN);
+        DrawText(119U, 84U, job.zero_progress, 2U, COLOR_CYAN);
+        DrawLabel(48U, 135U, "长按 ENC 取消", COLOR_MUTED);
+    }
+    else if (phase == ZERO_VIEW_SAVE)
+    {
+        DrawLabel(48U, 61U, "已通过稳定检查", COLOR_WHITE);
+        DrawText(48U, 86U, job.zero_codes, 2U, COLOR_CYAN);
+        DrawLabel(48U, 127U, "保存中 请勿断电", COLOR_AMBER);
+    }
+    else if (phase == ZERO_VIEW_SUCCESS)
+    {
+        DrawLabel(48U, 61U, "校准成功 已保存", COLOR_CYAN);
+        DrawText(48U, 86U, job.zero_codes, 2U, COLOR_WHITE);
+        DrawLabel(48U, 111U, "移除短接", COLOR_WHITE);
+        DrawLabel(48U, 135U, "短按 ENC 返回", COLOR_MUTED);
+    }
+    else
+    {
+        const char *reason;
+        switch (job.status.zero_result)
+        {
+            case SCOPE_ZERO_RANGE: reason = "零点超界"; break;
+            case SCOPE_ZERO_NOISE: reason = "波动过大"; break;
+            case SCOPE_ZERO_DRIFT: reason = "均值漂移"; break;
+            case SCOPE_ZERO_STORAGE: reason = "保存失败"; break;
+            case SCOPE_ZERO_CAPTURE: reason = "采集故障"; break;
+            default: reason = "数据无效"; break;
+        }
+        DrawLabel(48U, 61U, "校准失败", COLOR_AMBER);
+        DrawLabel(48U, 82U, reason, COLOR_WHITE);
+        DrawLabel(48U, 107U, "保留原值", COLOR_WHITE);
+        DrawLabel(48U, 135U, job.status.afe_on ? "短按 ENC 返回" : "请复位", COLOR_MUTED);
+    }
+}
+
 static void RenderPlot(void)
 {
     for (uint16_t i = 0U; i <= 10U; ++i)
@@ -394,7 +450,8 @@ static void RenderPlot(void)
         else if (job.status.phase == VIEW_AUTOSET) DrawLabel(134U, 104U, "自动设置", COLOR_MUTED);
         else DrawLabel(125U, 104U, "按 RUN 开始", COLOR_MUTED);
     }
-    RenderMenu();
+    if (job.status.zero_phase != ZERO_VIEW_NONE) RenderZero();
+    else RenderMenu();
 }
 
 static void RenderMeasure(void)
@@ -405,7 +462,9 @@ static void RenderMeasure(void)
     DrawText(225U, 182U, job.freq_text, 1U, COLOR_CYAN);
     DrawText(6U, 192U, job.min_text, 1U, COLOR_MUTED);
     DrawText(113U, 192U, job.max_text, 1U, COLOR_MUTED);
-    DrawText(225U, 192U, job.status.calibrated ? "CAL" : "UNCAL", 1U, COLOR_AMBER);
+    /* ZCAL 只代表零点已校准，不能冒充整个量程的增益校准。 */
+    DrawText(225U, 192U, job.status.calibrated ? "CAL" : job.status.zero_calibrated ? "ZCAL" : "UNCAL", 1U,
+             job.status.calibrated || job.status.zero_calibrated ? COLOR_CYAN : COLOR_AMBER);
     if (job.status.has_frame && job.status.measurement.clipped) DrawText(275U, 192U, "CLIP", 1U, COLOR_AMBER);
     DrawText(6U, 201U, job.frame_text, 1U, COLOR_MUTED);
 }
@@ -472,6 +531,8 @@ static void FormatStatus(const ScopeTimebase *tb)
     else if (s->ui.menu_item == SCOPE_MENU_RATE) FormatRateOption(job.menu_value, sizeof(job.menu_value), s->ui.edit_index);
     else if (s->ui.menu_item == SCOPE_MENU_HYST) (void)snprintf(job.menu_value, sizeof(job.menu_value), "%uMV", (unsigned)ScopeSettings_HystAt(s->ui.edit_index));
     else (void)snprintf(job.menu_value, sizeof(job.menu_value), "确认");
+    (void)snprintf(job.zero_progress, sizeof(job.zero_progress), "%u/%u", (unsigned)s->zero_frames, (unsigned)SCOPE_ZERO_FRAME_COUNT);
+    (void)snprintf(job.zero_codes, sizeof(job.zero_codes), "N0:%u>%u", (unsigned)s->zero_old_raw, (unsigned)s->zero_new_raw);
 
     if (!s->has_frame)
     {

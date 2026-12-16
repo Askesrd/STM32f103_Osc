@@ -56,8 +56,18 @@ ENTRY(Reset_Handler)
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 20K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 64K
+/* 官方 64 KiB Flash：前 62 KiB 放固件，最后两页各 1 KiB 用于校准持久化。
+   预留区没有输出节，HEX/BIN 不包含校准数据；禁止链接器把代码或 .data 初值放入该区。 */
+FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 62K
+CALIBRATION (r) : ORIGIN = 0x0800F800, LENGTH = 2K
 }
+
+/* 被 scope_cal_flash.c 引用；CubeMX 重新生成时若丢失这些符号，链接将失败。 */
+__scope_cal_page_a = ORIGIN(CALIBRATION);
+__scope_cal_page_b = ORIGIN(CALIBRATION) + 1K;
+__scope_cal_end = ORIGIN(CALIBRATION) + LENGTH(CALIBRATION);
+ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) == ORIGIN(CALIBRATION), "Flash calibration overlap")
+ASSERT(__scope_cal_end == 0x08010000, "Flash calibration layout invalid")
 
 /* Highest address of the user mode stack */
 _estack = ORIGIN(RAM) + LENGTH(RAM);    /* end of RAM */
