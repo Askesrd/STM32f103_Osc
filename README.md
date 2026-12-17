@@ -2,7 +2,7 @@
 
 用一块 STM32F103C8T6 核心板和自制的 100 × 100 mm 四层底板，搭出一台能独立采集、触发和显示波形的示波器。底板集成了模拟前端、2.8 英寸彩屏、旋转编码器和两个按键。接入信号后，短按 **AUTO** 就能自动选择时基和垂直刻度，短按 **RUN** 可以停住波形查看读数。
 
-[操作与零点校准](docs/guide.md) · [硬件接口与固件构建](docs/engineering.md) · [样机实测与局限](docs/measurements.md)
+[操作与零点校准](docs/guide.md) · [硬件接口与固件构建](docs/engineering.md) · [样机实测与局限](docs/measurements.md) · [许可与署名](#许可与署名)
 
 ![实板测量 20 Hz 正弦波，屏幕显示 19.9 Hz、2.011 Vpp，采样率为 10 kSa/s](docs/images/bench-20hz.svg)
 
@@ -42,3 +42,13 @@
 | 复核样机表现 | [波形、触发、带宽与校零数据](docs/measurements.md) |
 
 当前文档对应固件 `stage5-zero`（`f5445a5`）。硬件以可编辑的 EDA 工程提供，生产用的 Gerber、BOM 和贴片坐标可从工程导出。
+
+## 许可与署名
+
+**允许商用。** 分发本项目的原创内容或交付基于本设计的产品时，须按[各部分的许可](LICENSE.md)保留署名和来源。可参考下面的写法。
+
+> 本作品基于 Origami（GitHub @Askesrd）的 STM32f103_Osc 项目。原项目见 <https://github.com/Askesrd/STM32f103_Osc>
+
+原创固件采用 [MIT](LICENSES/MIT.txt)，原创硬件设计采用 [CERN-OHL-P-2.0](LICENSES/CERN-OHL-P-2.0.txt)，原创文档与图片采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.zh-hans)。分发固件时请附上 MIT 声明全文，交付硬件时须确保用户能查阅[硬件声明](PCB/NOTICE.md)。转载文档或图片时请附上许可链接，注明修改情况。第三方内容沿用各自的许可。
+
+如果你用这套设计做了产品，欢迎通过邮件向 [Origami（@Askesrd）](https://github.com/Askesrd) 分享照片或产品链接。**邮件通知完全自愿，无需事先联系或等待回复。**
